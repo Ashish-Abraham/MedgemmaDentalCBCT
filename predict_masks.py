@@ -96,7 +96,7 @@ def main():
     ap.add_argument("--flat_volumes_dir", default=None,
                     help="also create <case_id>.nii symlinks here (use as --volume_dir for the report script)")
     ap.add_argument("--model_dir", default=str(Path(__file__).resolve().parent / "model"))
-    ap.add_argument("--folds", type=int, nargs="+", default=[0])
+    ap.add_argument("--folds", nargs="+", default=["0"], help="e.g. 0  or  all (model from the training notebook)")
     ap.add_argument("--checkpoint", default="checkpoint_best.pth")
     ap.add_argument("--tile_step_size", type=float, default=0.7, help="lower = slower, slightly more accurate")
     ap.add_argument("--tta", action="store_true", help="enable mirroring TTA (off by default)")
@@ -105,6 +105,7 @@ def main():
     ap.add_argument("--keep_jaws", action="store_true", help="also keep labels 1 and 2 (default: only teeth/canals/sinuses)")
     ap.add_argument("--overwrite", action="store_true", help="re-do cases whose mask already exists")
     args = ap.parse_args()
+    args.folds = [int(f) if f.isdigit() else f for f in args.folds]
 
     vols = list_volumes(args.input_dir)
     if not vols:
