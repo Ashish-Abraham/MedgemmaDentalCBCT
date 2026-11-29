@@ -7,7 +7,8 @@ idea:
 
   --mode text          system 1: age/sex/main appeal + 5 retrieved records
   --mode facts         system 2: + tooth facts file derived from the U-Mamba2 mask
-  --mode facts_images  system 3: + overview slices with mask outline + tooth-centred crops
+  --mode facts_images  system 3: + overview slices (axial / coronal / sagittal) with mask outline
+                       + tooth-centred crops
 
 Per patient it writes
   * predictions.json   clean 3-field assessment (source tags stripped) -> used for scoring
@@ -17,7 +18,11 @@ Per patient it writes
 Expected inputs (all keyed by case id):
   --volume_dir/<case_id>.nii.gz   CBCT volume
   --mask_dir/<case_id>.nii.gz     U-Mamba2 tooth mask on the scan's own grid
-  --slice_index_json              {case_id: [20 absolute axial indices used for BiomedCLIP]}
+  --slice_index_json              output of make_slice_index.py, either
+                                    slice_index_views.json  {case_id: {"axial": [...], "coronal": [...], "sagittal": [...]}}
+                                    slice_index.json        {case_id: [axial indices]}   (old format, still accepted)
+                                  indices are absolute, with --slice_axis moved last:
+                                  axial = vol[:, :, k], coronal = vol[:, k, :], sagittal = vol[k, :, :]
   --facts_dir/<case_id>.txt       optional cache of the facts file (computed if absent)
 """
 
@@ -78,6 +83,8 @@ TOOTH_LIST_RE = re.compile(
 )
 ICD_RE = re.compile(r"\b[A-Z]\d{2}(?:\.\d+)?\b")
 
+VIEW_NAMES = ("axial", "coronal", "sagittal")
+
 
 # --------------------------------------------------------------------------- #
 # Prompts
@@ -100,8 +107,8 @@ def build_system_prompt(mode):
         )
     if has_img:
         inputs += (
-            "- CBCT slices of THIS patient: overview axial slices and tooth-centred crops. "
-            "A thin red outline marks segmented teeth; yellow marks the tooth named in the complaint\n"
+            "- CBCT slices of THIS patient: overview axial, coronal and sagittal slices and tooth-centred "
+            "axial crops. A thin red outline marks segmented structures; yellow marks the tooth named in the complaint\n"
         )
     inputs += "- reference records of other patients with visually similar CBCT scans\n"
 
@@ -302,6 +309,22 @@ def load_nifti(path, slice_axis):
     return np.transpose(data, order), spacing[order]
 
 
+def load_axcodes(path, slice_axis):
+    """Anatomical axis codes of the array after the slice axis has been moved last (same order as load_nifti)."""
+    codes = nib.aff2axcodes(nib.load(str(path)).affine)
+    order = [a for a in range(3) if a != slice_axis] + [slice_axis]
+    return tuple(codes[a] for a in order)
+
+
+def parse_views(entry):
+    """Accepts [axial idx...] (old format) or {"axial": [...], "coronal": [...], "sagittal": [...]}."""
+    if not entry:
+        return {v: [] for v in VIEW_NAMES}
+    if isinstance(entry, dict):
+        return {v: [int(i) for i in entry.get(v, [])] for v in VIEW_NAMES}
+    return {"axial": [int(i) for i in entry], "coronal": [], "sagittal": []}
+
+
 def compute_facts(mask, spacing, label_map, complaint_teeth, sampled_idx, min_voxels=100):
     tooth_label = {f: int(label_map.get("teeth", {}).get(str(f), f)) for f in ALL_FDI}
     structs = {**DEFAULT_STRUCTURES, **label_map.get("structures", {})}
@@ -388,7 +411,7 @@ def compute_facts(mask, spacing, label_map, complaint_teeth, sampled_idx, min_vo
 
 
 # --------------------------------------------------------------------------- #
-# Images: same slices as BiomedCLIP, mask outline, tooth-centred crops
+# Images: selected slices (make_slice_index.py), mask outline, tooth-centred crops
 # --------------------------------------------------------------------------- #
 def norm_slice(sl):
     """Per-slice min-max scaling. Replace with the exact scaling used in your BiomedCLIP pipeline."""
@@ -409,23 +432,71 @@ def draw_outline(gray, labels, highlight=None):
     return rgb
 
 
-def render(gray, labels, out_size, highlight=None):
-    """Image: bilinear/Lanczos. Mask: nearest-neighbour so labels are not blurred."""
+def to_square(a):
+    """Letterbox a 2-D array to a square (zeros) so coronal/sagittal planes are not stretched."""
+    h, w = a.shape[:2]
+    s = max(h, w)
+    out = np.zeros((s, s) + a.shape[2:], dtype=a.dtype)
+    out[(s - h) // 2:(s - h) // 2 + h, (s - w) // 2:(s - w) // 2 + w] = a
+    return out
+
+
+def orient_plane(a, view, codes):
+    """Standard display: superior at top; coronal = patient right on image left; sagittal = anterior on image left.
+    Axial is left exactly as before (rows = array axis 0). `a` is vol[:, k, :] (coronal) or vol[k, :, :] (sagittal)."""
+    if view == "axial":
+        return a
+    a = a.T
+    if codes[2] == "S":
+        a = a[::-1]
+    if view == "coronal" and codes[0] == "R":
+        a = a[:, ::-1]
+    if view == "sagittal" and codes[1] == "A":
+        a = a[:, ::-1]
+    return np.ascontiguousarray(a)
+
+
+def render(gray, labels, out_size, highlight=None, square=False):
+    """Image: bilinear/Lanczos. Mask: nearest-neighbour so labels are not blurred.
+    square=True letterboxes instead of stretching (used for coronal/sagittal; axial keeps the old stretching)."""
+    if square:
+        gray, labels = to_square(gray), to_square(labels)
     g = np.array(Image.fromarray(gray).resize((out_size, out_size), Image.LANCZOS))
     lab = np.array(Image.fromarray(labels.astype(np.int32)).resize((out_size, out_size), Image.NEAREST))
     return Image.fromarray(draw_outline(g, lab, highlight))
 
 
-def build_images(vol, mask, facts, sampled_idx, complaint_teeth, label_map, args):
+def build_images(vol, mask, facts, views, complaint_teeth, label_map, args, codes):
     images = []
     tooth_label = lambda f: int(label_map.get("teeth", {}).get(str(f), f))
-    # a) 4 evenly spaced slices out of the 20 (same indices as BiomedCLIP)
-    for pos in np.linspace(0, len(sampled_idx) - 1, 4).round().astype(int):
-        k = int(sampled_idx[pos])
-        img = render(norm_slice(vol[:, :, k]), mask[:, :, k], args.overview_size)
-        images.append((f"Overview axial slice {k} (red outline = segmented teeth):", img))
+    sampled_idx = views["axial"]
 
-    # b) up to 3 crops around teeth named in the complaint, cut from the full-resolution slice that intersects the tooth
+    # a) axial overview: all stored slices, or max_axial_overview evenly spaced ones if more are stored
+    ax = list(sampled_idx)
+    if len(ax) > args.max_axial_overview:
+        pick = np.linspace(0, len(ax) - 1, args.max_axial_overview).round().astype(int)
+        ax = [ax[i] for i in pick]
+    for k in ax:
+        if 0 <= k < vol.shape[2]:
+            img = render(norm_slice(vol[:, :, k]), mask[:, :, k], args.overview_size)
+            images.append((f"Overview axial slice {k} (red outline = segmented structures):", img))
+
+    # b) coronal / sagittal overview (oriented, letterboxed)
+    for view, axis, side in (("coronal", 1, "image left = patient right"),
+                             ("sagittal", 0, "image left = anterior")):
+        for k in views[view]:
+            if not 0 <= k < vol.shape[axis]:
+                continue
+            g = vol[:, k, :] if view == "coronal" else vol[k, :, :]
+            lab = mask[:, k, :] if view == "coronal" else mask[k, :, :]
+            g = orient_plane(norm_slice(g), view, codes)
+            lab = orient_plane(lab, view, codes)
+            img = render(g, lab, args.overview_size, square=True)
+            images.append((f"Overview {view} slice {k} (superior at top, {side}; "
+                           f"red outline = segmented structures):", img))
+
+    # c) up to 3 axial crops around teeth named in the complaint, cut from the full-resolution slice
+    #    that intersects the tooth (nearest stored slice inside the tooth's range, else the centroid slice)
     named = [t for t in sorted(complaint_teeth) if t in facts["teeth"]][:3]
     for fdi in named:
         ft = facts["teeth"][fdi]
@@ -454,15 +525,14 @@ def prepare_case_inputs(case_id, case, args, label_map, slice_index):
     out["complaint_teeth"] = complaint_teeth
 
     mask_path = find_file(args.mask_dir, case_id) if args.mask_dir else None
-    sampled = slice_index.get(case_id)
+    views = parse_views(slice_index.get(case_id))
     if mask_path is None:
         out["notes"].append("mask file not found; segmentation facts unavailable")
         out["facts_text"] = "Segmentation unavailable for this patient."
         return out
 
     mask, spacing = load_nifti(mask_path, args.slice_axis)
-    sampled = sampled or []
-    facts = compute_facts(mask, spacing, label_map, complaint_teeth, sampled,
+    facts = compute_facts(mask, spacing, label_map, complaint_teeth, views["axial"],
                           args.min_component_voxels)
 
     cached = Path(args.facts_dir) / f"{case_id}.txt" if args.facts_dir else None
@@ -476,13 +546,14 @@ def prepare_case_inputs(case_id, case, args, label_map, slice_index):
 
     if args.mode == "facts_images":
         vol_path = find_file(args.volume_dir, case_id) if args.volume_dir else None
-        if vol_path is None or not sampled:
+        if vol_path is None or not any(views.values()):
             out["notes"].append("volume or slice indices missing; images skipped")
         else:
             vol, _ = load_nifti(vol_path, args.slice_axis)
             if vol.shape != mask.shape:
                 raise ValueError(f"volume {vol.shape} and mask {mask.shape} shapes differ for case {case_id}")
-            out["images"] = build_images(vol, mask, facts, sampled, complaint_teeth, label_map, args)
+            codes = load_axcodes(vol_path, args.slice_axis)
+            out["images"] = build_images(vol, mask, facts, views, complaint_teeth, label_map, args, codes)
             if args.save_images_dir:
                 d = Path(args.save_images_dir) / str(case_id)
                 d.mkdir(parents=True, exist_ok=True)
@@ -731,7 +802,10 @@ def main():
     ap.add_argument("--volume_dir", default=None)
     ap.add_argument("--mask_dir", default=None)
     ap.add_argument("--slice_index_json", default=None,
-                    help="{case_id: [20 absolute axial indices]} recorded from the BiomedCLIP slice selection")
+                    help="make_slice_index.py output: slice_index_views.json "
+                         "({case_id: {axial, coronal, sagittal}}) or slice_index.json ({case_id: [axial idx]})")
+    ap.add_argument("--max_axial_overview", type=int, default=4,
+                    help="max axial overview images; if more axial indices are stored, evenly spaced ones are used")
     ap.add_argument("--facts_dir", default=None, help="cache dir for facts text files")
     ap.add_argument("--min_component_voxels", type=int, default=100,
                     help="ignore mask components smaller than this many voxels")
